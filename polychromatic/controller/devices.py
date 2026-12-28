@@ -326,6 +326,10 @@ class DevicesTab(shared.TabData):
         self.summary_widget = self._get_device_summary_widget(device)
         layout.addWidget(self.summary_widget)
 
+        read_hardware_effect = getattr(device, "read_hardware_effect_state", None)
+        if read_hardware_effect is not None:
+            layout.addWidget(self._create_hardware_effect_status(device, read_hardware_effect))
+
         for zone in device.zones:
             widgets = []
             first_zone = True if device.zones[0] == zone else False
@@ -371,6 +375,11 @@ class DevicesTab(shared.TabData):
                 param_row = self._create_effect_parameter_controls(device, zone, active_effect)
                 if param_row:
                     widgets.insert(effects_index, param_row)
+                    effects_index += 1
+
+                speed_option = getattr(active_effect, "speed", None)
+                if speed_option is not None:
+                    widgets.insert(effects_index, self._create_effect_speed_control(device, active_effect, speed_option))
                     effects_index += 1
 
                 colours_required = self.middleman.get_active_colours_required(active_effect)
@@ -446,6 +455,66 @@ class DevicesTab(shared.TabData):
         if (battery.percentage, battery.is_charging) != before:
             self._refresh_summary_widget()
 
+    def _create_hardware_effect_status(self, device, read_hardware_effect):
+        """Keep the device's reported effect visible without refreshing the controls."""
+        label = QLabel()
+        label.setObjectName("HardwareEffectState")
+        label.setWordWrap(True)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        timer = QTimer(label)
+        unavailable = self._("Unavailable")
+
+        def _refresh():
+            try:
+                state = read_hardware_effect()
+            except Exception as e:
+                if label.text() != unavailable:
+                    self.dbg.stdout(f"Could not refresh hardware effect: {e}", self.dbg.warning, 1)
+                    label.setText(unavailable)
+                return
+
+            description = self._describe_hardware_effect(device, state)
+            if label.text() != description:
+                label.setText(description)
+
+        def _refresh_if_visible():
+            if label.isVisible() and not self.main_window.isMinimized():
+                _refresh()
+
+        _refresh()
+        timer.timeout.connect(_refresh_if_visible)
+        timer.start(2000)
+        return self.widgets.create_row_widget(self._("Hardware Effect"), [label])
+
+    def _describe_hardware_effect(self, device, state):
+        """Format the active effect and the parameters returned by the firmware."""
+        effect, colours, speed, direction = state
+        effects = {
+            "none": (self._("Off"),),
+            "static": (self._("Static"),),
+            "breathRandom": (self._("Breath"), self._("Random")),
+            "breathSingle": (self._("Breath"), self._("Single")),
+            "breathDual": (self._("Breath"), self._("Dual")),
+            "spectrum": (self._("Spectrum"),),
+            "wave": (self._("Wave"),),
+            "starlightRandom": (self._("Starlight"), self._("Random")),
+            "starlightSingle": (self._("Starlight"), self._("Single")),
+            "starlightDual": (self._("Starlight"), self._("Dual")),
+            "custom": (self._("Custom"),),
+            "fire": (self._("Fire"),),
+        }
+        parts = list(effects.get(effect, (self._("Unknown"),)))
+
+        if direction:
+            directions = {param.data: param.label for zone in device.zones for option in zone.options
+                          if option.uid == "wave" for param in option.parameters}
+            parts.append(directions.get(direction, str(direction)))
+        if speed:
+            parts.append(self._("Speed {}").format(speed))
+        if colours:
+            parts.append(", ".join("#" + colours[i:i + 3].hex().upper() for i in range(0, len(colours), 3)))
+        return " · ".join(parts)
+
     def _create_row_control(self, option):
         """
         Returns a list of widgets for the specified option.
@@ -459,7 +528,7 @@ class DevicesTab(shared.TabData):
         elif isinstance(option, Backend.MultipleChoiceOption):
             return self.widgets.create_row_widget(option.label, self._create_control_select(option))
 
-    def _create_control_slider(self, option: Backend.SliderOption):
+    def _create_control_slider(self, option: Backend.SliderOption, apply_value=None):
         """
         Returns a list of controls that make up a slider for changing a variable option.
         """
@@ -481,8 +550,9 @@ class DevicesTab(shared.TabData):
 
         _update_label(option.value)
 
-        debounce_timer = QTimer()
+        debounce_timer = QTimer(slider)
         debounce_timer.setSingleShot(True)
+        apply_value = apply_value if apply_value is not None else option.apply
 
         def _slider_changed(value):
             _update_label(value)
@@ -491,7 +561,7 @@ class DevicesTab(shared.TabData):
         def _apply_value():
             self.dbg.stdout(f"{self.current_device.name}: Applying option {option.uid} with value: {str(slider.value())}", self.dbg.action, 1)
             try:
-                option.apply(slider.value())
+                apply_value(slider.value())
             except Exception as e:
                 self._catch_command_error(self.current_device, e)
                 return
@@ -649,7 +719,22 @@ class DevicesTab(shared.TabData):
             widgets.append(_make_button(param))
 
         self.btn_grps["radio_param_" + zone.zone_id] = widgets
-        return self.widgets.create_row_widget(self._("Effect Mode"), widgets, vertical=True)
+        heading = self._("Direction") if getattr(option, "speed", None) is not None else self._("Effect Mode")
+        return self.widgets.create_row_widget(heading, widgets, vertical=True)
+
+    def _create_effect_speed_control(self, device, option, speed_option):
+        """Change Wave speed while preserving the selected direction."""
+        param = self.middleman.get_active_parameter(option) or self.middleman.get_default_parameter(option)
+
+        def _set_speed(speed):
+            self.middleman.stop_software_effect(device.serial)
+            option.apply((param.data, speed))
+
+        widgets = self._create_control_slider(speed_option, _set_speed)
+        widgets[0].setObjectName("WaveSpeed")
+        widgets[0].setAccessibleName(self._("Wave Speed"))
+        widgets.append(QLabel(self._("Lower is faster")))
+        return self.widgets.create_row_widget(speed_option.label, widgets)
 
     def _create_colour_control(self, device, zone, pos, colours):
         """

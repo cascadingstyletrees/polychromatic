@@ -217,6 +217,13 @@ class OpenRazerBackend(Backend):
         device.serial = serial
         device.monochromatic = self._is_device_monochromatic(rdevice)
 
+        def read_hardware_effect_state():
+            return rdevice.fx.hardware_effect_state
+
+        device.read_hardware_effect_state = (
+            read_hardware_effect_state if rdevice.fx.has("hardware_effect_state") else None
+        )
+
         _vid_pid = self._get_device_vid_pid(rdevice)
         device.vid = _vid_pid.get("vid")
         device.pid = _vid_pid.get("pid")
@@ -242,7 +249,12 @@ class OpenRazerBackend(Backend):
 
         # Add brightness & effects (per zone)
         for zone in device.zones:
-            zone._persistence = self._get_persistence(self._map_zone_id_to_rzone(rdevice, zone), zone, serial)
+            read_effect_state = device.read_hardware_effect_state if zone.zone_id == "main" else None
+            zone._persistence = self._get_persistence(
+                self._map_zone_id_to_rzone(rdevice, zone), zone, serial, read_effect_state
+            )
+            if read_effect_state:
+                zone._persistence.refresh()
 
             brightness = self._get_brightness_option(rdevice, zone)
             if brightness:
@@ -250,6 +262,9 @@ class OpenRazerBackend(Backend):
 
             effects = self._get_effect_options(rdevice, zone)
             if effects:
+                if read_effect_state:
+                    for effect in effects:
+                        effect.refresh()
                 zone.options += effects
 
         workarounds = self._get_workaround_options(rdevice)
@@ -286,13 +301,13 @@ class OpenRazerBackend(Backend):
 
         return device
 
-    def _get_persistence(self, rzone, zone, serial):
+    def _get_persistence(self, rzone, zone, serial, read_effect_state=None):
         """
         Returns OpenRazerPersistence() or OpenRazerPersistenceFallback()
         depending on this running version of OpenRazer.
         """
         if self.persistence_supported:
-            return OpenRazerPersistence(rzone)
+            return OpenRazerPersistence(rzone, read_effect_state)
 
         return OpenRazerPersistenceFallback(zone.zone_id, serial, self.persistence_fallback_path)
 
@@ -849,24 +864,44 @@ class OpenRazerBackend(Backend):
 
         if self._has_zone_capability(rdevice, zone, "wave"):
             class WaveOption(Backend.EffectOption):
-                def __init__(self, rzone, persistence):
+                def __init__(self, rzone, persistence, speed):
                     super().__init__()
                     self._rzone = rzone
                     self._persistence = persistence
                     self.uid = "wave"
+                    self.speed = speed
 
                 def refresh(self):
                     self.active = True if self._persistence.state["effect"] == "wave" else False
                     for param in self.parameters:
                         param.active = True if self._persistence.state["wave_dir"] == param.data else False
+                    if self.active and self.speed is not None:
+                        current_speed = self._persistence.state["speed"]
+                        if self.speed.min <= current_speed <= self.speed.max:
+                            self.speed.value = current_speed
 
                 def apply(self, direction):
-                    # direction: 1 or 2
-                    self._rzone.wave(int(direction))
+                    if self.speed is None:
+                        self._rzone.wave(int(direction))
+                    else:
+                        if isinstance(direction, tuple):
+                            direction, speed = direction
+                        else:
+                            speed = self.speed.value
+                        self._rzone.wave(int(direction), speed=int(speed))
+                        self.speed.value = int(speed)
                     self._persistence.save("effect", "wave")
                     self._persistence.save("wave_dir", str(direction))
 
-            option = WaveOption(rzone, zone._persistence)
+            speed = None
+            if self._has_zone_capability(rdevice, zone, "wave_speed"):
+                speed = Backend.SliderOption()
+                speed.label = self._("Speed")
+                speed.min = 16
+                speed.max = 80
+                speed.value = 40
+
+            option = WaveOption(rzone, zone._persistence, speed)
             option.label = self._("Wave")
             option.icon = self.get_icon("options", "wave")
 
@@ -1099,6 +1134,31 @@ class OpenRazerBackend(Backend):
             if str(rdevice.name).find("Pro Type Ultra") != -1 and rdevice.type == "keyboard":
                 option.colours_required = 0
                 option.colours = ["#FFFFFF"]
+
+        if self._has_zone_capability(rdevice, zone, "fire"):
+            class FireOption(Backend.EffectOption):
+                def __init__(self, rzone, persistence):
+                    super().__init__()
+                    self._rzone = rzone
+                    self._persistence = persistence
+                    self.uid = "fire"
+                    self.colours_required = 1
+                    self.colours = ["#FF0000"]
+
+                def refresh(self):
+                    self.active = self._persistence.state["effect"] == "fire"
+                    if self.active:
+                        self.colours = self._persistence.state["colours"][:1]
+
+                def apply(self, param=None):
+                    self._rzone.fire(*common.hex_to_rgb(self.colours[0]))
+                    self._persistence.save("effect", "fire")
+                    self._persistence.save("colour_1", self.colours[0])
+
+            option = FireOption(rzone, zone._persistence)
+            option.label = self._("Fire")
+            option.icon = self.get_icon("options", "fire")
+            options.append(option)
 
         if has_breath_random or has_breath_mono or has_breath_single or has_breath_dual or has_breath_triple:
             class BreathOption(Backend.EffectOption):
@@ -1659,38 +1719,50 @@ class OpenRazerPersistence(object):
     Due to a daemon bug, there is no way to tell if a device does not support/need
     persistence, so we must fail gracefully (#294, openrazer/openrazer#1380)
     """
-    state = {
-        "effect": "spectrum",
-        "colours": ["#00FF00", "#FF0000", "#0000FF"],
-        "wave_dir": 1,
-        "speed": 2,
-    }
-
-    def __init__(self, rzone):
+    def __init__(self, rzone, read_effect_state=None):
         self.rzone = rzone
+        self._read_effect_state = read_effect_state
+        self._last_hardware_effect = None
+        self.state = {
+            "effect": "spectrum",
+            "colours": ["#00FF00", "#FF0000", "#0000FF"],
+            "wave_dir": 1,
+            "speed": 2,
+        }
 
     def _convert_colour_bytes(self, rzone):
         """
         Convert the daemon's '.colors' hex output to a list consisting of #RRGGBB strings.
         """
-        input_hex = rzone.colors.hex()
+        return self._merge_colour_bytes(rzone.colors)
 
-        if len(input_hex) >= 6:
-            primary_hex = input_hex[:6]
-
-        if len(input_hex) >= 12:
-            secondary_hex = input_hex[6:12]
-
-        if len(input_hex) >= 18:
-            tertiary_hex = input_hex[12:18]
-
-        return [
-            "#" + primary_hex,
-            "#" + secondary_hex,
-            "#" + tertiary_hex
-        ]
+    def _merge_colour_bytes(self, rgb):
+        colours = self.state["colours"].copy()
+        for index in range(min(len(rgb) // 3, len(colours))):
+            start = index * 3
+            colours[index] = "#" + rgb[start:start + 3].hex()
+        return colours
 
     def refresh(self):
+        if self._read_effect_state:
+            try:
+                hardware_effect = self._read_effect_state()
+                # Custom frames are temporary. Preserve the native effect so
+                # that live preview can restore it when the editor closes.
+                if hardware_effect.effect == "custom":
+                    hardware_effect = self._last_hardware_effect
+                if hardware_effect is not None and hardware_effect.effect != "unknown":
+                    self.state.update(
+                        effect=hardware_effect.effect,
+                        wave_dir=hardware_effect.direction or self.state["wave_dir"],
+                        speed=hardware_effect.speed,
+                        colours=self._merge_colour_bytes(hardware_effect.colors),
+                    )
+                    self._last_hardware_effect = hardware_effect
+                    return
+            except Exception:
+                pass
+
         try:
             self.state["effect"] = str(self.rzone.effect)
             self.state["wave_dir"] = int(self.rzone.wave_dir)
@@ -1709,6 +1781,7 @@ class OpenRazerPersistenceFallback(OpenRazerPersistence):
     Use a file-based persistence for backwards compatibility (<= 2.9.0)
     """
     def __init__(self, zone_id, serial, path):
+        super().__init__(None)
         self.zone_id = zone_id
         self.serial = serial
         self.persistence_path = path
